@@ -22,6 +22,10 @@ inputs:
     description: "Do not send notifications if the actor is a bot"
     required: false
     default: "false"
+  ignore_pr_comments:
+    description: "Ignore issue_comment events originating from Pull Requests"
+    required: false
+    default: "true"
   language:
     description: "Language of the notification (ru / en)"
     required: false
@@ -38,18 +42,32 @@ runs:
         THREAD_ID: ${{ inputs.message_thread_id }}
         USER_MAP: ${{ inputs.user_map }}
         IGNORE_BOTS: ${{ inputs.ignore_bots }}
+        IGNORE_PR_COMMENTS: ${{ inputs.ignore_pr_comments }}
         LANG_SET: ${{ inputs.language }}
 
         EVENT_NAME: ${{ github.event_name }}
         ACTION: ${{ github.event.action }}
         ACTOR: ${{ github.actor }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
 
         ISSUE_NUM: ${{ github.event.issue.number }}
         ISSUE_TITLE: ${{ github.event.issue.title }}
+        ISSUE_BODY: ${{ github.event.issue.body }}
         ISSUE_URL: ${{ github.event.issue.html_url }}
+        ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+        ISSUE_ASSIGNEE: ${{ github.event.issue.assignees[0].login || github.event.issue.assignee.login }}
         STATE_REASON: ${{ github.event.issue.state_reason }}
-        ASSIGNEE: ${{ github.event.assignee.login }}
+        LOCK_REASON: ${{ github.event.issue.active_lock_reason }}
+        IS_PR: ${{ github.event.issue.pull_request != null }}
+
+        EVENT_ASSIGNEE: ${{ github.event.assignee.login }}
+        EVENT_LABEL: ${{ github.event.label.name }}
+        MILESTONE: ${{ github.event.milestone.title }}
         LABELS: ${{ join(github.event.issue.labels.*.name, ', ') }}
+
+        COMMENT_BODY: ${{ github.event.comment.body }}
+        COMMENT_URL: ${{ github.event.comment.html_url }}
       run: |
         # 1. Проверка на бота
         if [[ "$IGNORE_BOTS" == "true" && "$ACTOR" == *"[bot]"* ]]; then
@@ -57,91 +75,397 @@ runs:
             exit 0
         fi
 
-        # 2. Работаем только в контексте issues
-        if [[ "$EVENT_NAME" != "issues" || -z "$ISSUE_NUM" ]]; then
-            echo "Not an issue context. Skipping."
+        # 2. Фильтр комментариев к Pull Request
+        if [[ "$EVENT_NAME" == "issue_comment" && "$IS_PR" == "true" && "$IGNORE_PR_COMMENTS" == "true" ]]; then
+            echo "Comment belongs to a Pull Request and ignore_pr_comments=true. Skipping."
             exit 0
         fi
 
-        # 3. Экранирование HTML-спецсимволов для Telegram parse_mode=HTML
+        # 3. Хелперы
+        to_lower() {
+            printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+        }
+
         escape_html() {
             local s="$1"
+            local q='"'
             s="${s//&/&amp;}"
             s="${s//</&lt;}"
             s="${s//>/&gt;}"
-            echo "$s"
+            s="${s//$q/&quot;}"
+            printf '%s' "$s"
         }
 
-        # 4. Маппинг GitHub -> Telegram ника
-        get_tg_nick() {
-            local gh_name=$(echo "$1" | tr '[:upper:]' '[:lower:]' | xargs)
-            if [ -z "$USER_MAP" ]; then echo "@$1"; return; fi
-
-            local found=$(echo "$USER_MAP" | grep -i "^${gh_name}=" | cut -d'=' -f2 | xargs)
-            if [ -n "$found" ]; then
-                [[ "$found" != @* ]] && found="@$found"
-                echo "$found"
+        truncate_body() {
+            local body="$1"
+            if [ ${#body} -gt 300 ]; then
+                printf '%s...' "${body:0:297}"
             else
-                echo "@$1"
+                printf '%s' "$body"
             fi
         }
 
-        # 5. Локализация
+        get_tg_nick() {
+            local gh_name
+            gh_name=$(to_lower "$1")
+            if [[ -z "$USER_MAP" ]]; then
+                printf '@%s' "$1"
+                return
+            fi
+
+            local key val
+            while IFS='=' read -r key val; do
+                key="${key//$'\r'/}"
+                key="${key#"${key%%[![:space:]]*}"}"
+                key="${key%"${key##*[![:space:]]}"}"
+                key=$(to_lower "$key")
+
+                if [[ -n "$key" && "$key" == "$gh_name" ]]; then
+                    val="${val//$'\r'/}"
+                    val="${val#"${val%%[![:space:]]*}"}"
+                    val="${val%"${val##*[![:space:]]}"}"
+                    if [[ -n "$val" ]]; then
+                        [[ "$val" != @* ]] && val="@$val"
+                        printf '%s' "$val"
+                        return
+                    fi
+                fi
+            done <<< "$USER_MAP"
+
+            printf '@%s' "$1"
+        }
+
+        # Заменяет @gh_nick в тексте; ставит ровно ОДИН активный @тег (первый, не равный ACTOR).
+        # Результат пишет в глобальные переменные REPLACED_TEXT и BODY_HAS_TAG (без subshell).
+        BODY_HAS_TAG=false
+        REPLACED_TEXT=""
+
+        replace_mentions() {
+            local text="$1"
+            local actor_lower
+            actor_lower=$(to_lower "$ACTOR")
+
+            BODY_HAS_TAG=false
+            REPLACED_TEXT=""
+
+            local result=""
+            local regex='(^|[^A-Za-z0-9_])@([A-Za-z0-9_-]+)'
+
+            while [[ "$text" =~ $regex ]]; do
+                local full_match="${BASH_REMATCH[0]}"
+                local prefix_char="${BASH_REMATCH[1]}"
+                local gh_user="${BASH_REMATCH[2]}"
+
+                local before="${text%%"$full_match"*}"
+                local gh_lower
+                gh_lower=$(to_lower "$gh_user")
+
+                local tg_user
+                tg_user=$(get_tg_nick "$gh_user")
+                local safe_tg_no_at
+                safe_tg_no_at=$(escape_html "${tg_user#@}")
+
+                if [[ "$BODY_HAS_TAG" == "false" && "$gh_lower" != "$actor_lower" ]]; then
+                    result+="${before}${prefix_char}@${safe_tg_no_at}"
+                    BODY_HAS_TAG=true
+                else
+                    result+="${before}${prefix_char}<code>${safe_tg_no_at}</code>"
+                fi
+
+                text="${text#*"$full_match"}"
+            done
+
+            result+="$text"
+            REPLACED_TEXT="$result"
+        }
+
+        # 4. Локализация
         if [[ "$LANG_SET" == "en" ]]; then
             T_OPENED="🆕 <b>New Issue</b>"
+            T_EDITED="📝 <b>Issue Edited</b>"
+            T_DELETED="🗑 <b>Issue Deleted</b>"
             T_REOPENED="♻️ <b>Issue Reopened</b>"
             T_CLOSED="✅ <b>Issue Closed</b>"
             T_CLOSED_NOT_PLANNED="🚫 <b>Issue Closed (Not Planned)</b>"
+            T_CLOSED_DUPLICATE="📑 <b>Issue Closed (Duplicate)</b>"
             T_ASSIGNED="📌 <b>Issue Assigned</b>"
+            T_UNASSIGNED="✖️ <b>Issue Unassigned</b>"
+            T_LABELED="🏷 <b>Label Added</b>"
+            T_UNLABELED="🏷 <b>Label Removed</b>"
+            T_MILESTONED="🎯 <b>Added to Milestone</b>"
+            T_DEMILESTONED="🎯 <b>Removed from Milestone</b>"
+            T_PINNED="📍 <b>Issue Pinned</b>"
+            T_UNPINNED="📍 <b>Issue Unpinned</b>"
+            T_LOCKED="🔒 <b>Issue Locked</b>"
+            T_UNLOCKED="🔓 <b>Issue Unlocked</b>"
+            T_TRANSFERRED="➡️ <b>Issue Transferred</b>"
+            T_TYPED="🧩 <b>Issue Type Changed</b>"
+
+            T_COMM_CREATED="💬 <b>New Comment</b>"
+            T_COMM_EDITED="✏️ <b>Comment Edited</b>"
+            T_COMM_DELETED="🗑 <b>Comment Deleted</b>"
+
+            T_UNKNOWN_ACTION="⚠️ <b>Unknown Issue Action</b>"
+            T_UNKNOWN_EVENT="⚠️ <b>Unknown GitHub Event</b>"
+
             T_FROM="👤 By"
+            T_TO="🔔 To"
             T_ASSIGNEE="🛠 Assignee"
+            T_UNASSIGNEE="🛠 Unassigned"
+            T_LABEL_ADDED="➕ Added"
+            T_LABEL_REMOVED="➖ Removed"
+            T_MILESTONE="🏁 Milestone"
+            T_LOCK_REASON="🔐 Reason"
             T_LABELS="🏷 Labels"
+            T_ACTION="⚙️ Action"
+            T_EVENT="⚙️ Event"
+            T_VIEW_RUN="View Workflow Run"
         else
             T_OPENED="🆕 <b>Новая задача (Issue)</b>"
+            T_EDITED="📝 <b>Задача отредактирована</b>"
+            T_DELETED="🗑 <b>Задача удалена</b>"
             T_REOPENED="♻️ <b>Задача переоткрыта</b>"
             T_CLOSED="✅ <b>Задача закрыта</b>"
             T_CLOSED_NOT_PLANNED="🚫 <b>Задача закрыта (не планируется)</b>"
-            T_ASSIGNED="📌 <b>Назначен исполнитель задачи</b>"
+            T_CLOSED_DUPLICATE="📑 <b>Задача закрыта (дубликат)</b>"
+            T_ASSIGNED="📌 <b>Назначен исполнитель</b>"
+            T_UNASSIGNED="✖️ <b>Снят исполнитель</b>"
+            T_LABELED="🏷 <b>Добавлена метка</b>"
+            T_UNLABELED="🏷 <b>Удалена метка</b>"
+            T_MILESTONED="🎯 <b>Добавлена в Milestone</b>"
+            T_DEMILESTONED="🎯 <b>Удалена из Milestone</b>"
+            T_PINNED="📍 <b>Задача закреплена</b>"
+            T_UNPINNED="📍 <b>Задача откреплена</b>"
+            T_LOCKED="🔒 <b>Обсуждение заблокировано</b>"
+            T_UNLOCKED="🔓 <b>Обсуждение разблокировано</b>"
+            T_TRANSFERRED="➡️ <b>Задача перенесена</b>"
+            T_TYPED="🧩 <b>Изменён тип задачи</b>"
+
+            T_COMM_CREATED="💬 <b>Новый комментарий</b>"
+            T_COMM_EDITED="✏️ <b>Комментарий отредактирован</b>"
+            T_COMM_DELETED="🗑 <b>Комментарий удалён</b>"
+
+            T_UNKNOWN_ACTION="⚠️ <b>Неизвестное действие по задаче</b>"
+            T_UNKNOWN_EVENT="⚠️ <b>Неизвестное событие GitHub</b>"
+
             T_FROM="👤 От"
+            T_TO="🔔 Кому"
             T_ASSIGNEE="🛠 Исполнитель"
+            T_UNASSIGNEE="🛠 Снят"
+            T_LABEL_ADDED="➕ Добавлена"
+            T_LABEL_REMOVED="➖ Удалена"
+            T_MILESTONE="🏁 Milestone"
+            T_LOCK_REASON="🔐 Причина"
             T_LABELS="🏷 Метки"
+            T_ACTION="⚙️ Действие"
+            T_EVENT="⚙️ Событие"
+            T_VIEW_RUN="Открыть запуск Workflow"
         fi
 
-        # ACTOR_TG=$(get_tg_nick "$ACTOR")
+        NL=$'\n'
+        SAFE_ACTOR=$(escape_html "$ACTOR")
         HEADER=""
-        # DETAILS="${T_FROM}: <code>${ACTOR} </code> (${ACTOR_TG})"
-        DETAILS="${T_FROM}: <code>${ACTOR} </code>"
+        DETAILS="${T_FROM}: <code>${SAFE_ACTOR}</code>"
+        BODY_TEXT=""
+        TARGET_URL="$ISSUE_URL"
+        ASSIGN_INFO_LINE=""
 
-        # 6. Определение события
-        if [[ "$ACTION" == "opened" ]]; then
-            HEADER="$T_OPENED"
-        elif [[ "$ACTION" == "reopened" ]]; then
-            HEADER="$T_REOPENED"
-        elif [[ "$ACTION" == "closed" ]]; then
-            if [[ "$STATE_REASON" == "not_planned" ]]; then
-                HEADER="$T_CLOSED_NOT_PLANNED"
-            else
-                HEADER="$T_CLOSED"
-            fi
-        elif [[ "$ACTION" == "assigned" ]]; then
-            if [[ -z "$ASSIGNEE" ]]; then exit 0; fi
-            ASSIGNEE_TG=$(get_tg_nick "$ASSIGNEE")
-            HEADER="$T_ASSIGNED"
-            DETAILS="${DETAILS}\n${T_ASSIGNEE}: <b>${ASSIGNEE_TG}</b>"
+        # 5. Определение события
+        if [[ "$EVENT_NAME" == "issues" ]]; then
+            case "$ACTION" in
+                opened)
+                    HEADER="$T_OPENED"
+                    BODY_TEXT="$ISSUE_BODY"
+                    ;;
+                edited)
+                    HEADER="$T_EDITED"
+                    BODY_TEXT="$ISSUE_BODY"
+                    ;;
+                deleted)
+                    HEADER="$T_DELETED"
+                    ;;
+                reopened)
+                    HEADER="$T_REOPENED"
+                    ;;
+                closed)
+                    if [[ "$STATE_REASON" == "not_planned" ]]; then
+                        HEADER="$T_CLOSED_NOT_PLANNED"
+                    elif [[ "$STATE_REASON" == "duplicate" ]]; then
+                        HEADER="$T_CLOSED_DUPLICATE"
+                    else
+                        HEADER="$T_CLOSED"
+                    fi
+                    ;;
+                assigned)
+                    HEADER="$T_ASSIGNED"
+                    ;;
+                unassigned)
+                    HEADER="$T_UNASSIGNED"
+                    ;;
+                labeled)
+                    HEADER="$T_LABELED"
+                    if [[ -n "$EVENT_LABEL" ]]; then
+                        SAFE_EV_LABEL=$(escape_html "$EVENT_LABEL")
+                        DETAILS+="${NL}${T_LABEL_ADDED}: <code>${SAFE_EV_LABEL}</code>"
+                    fi
+                    ;;
+                unlabeled)
+                    HEADER="$T_UNLABELED"
+                    if [[ -n "$EVENT_LABEL" ]]; then
+                        SAFE_EV_LABEL=$(escape_html "$EVENT_LABEL")
+                        DETAILS+="${NL}${T_LABEL_REMOVED}: <code>${SAFE_EV_LABEL}</code>"
+                    fi
+                    ;;
+                milestoned)
+                    HEADER="$T_MILESTONED"
+                    if [[ -n "$MILESTONE" ]]; then
+                        SAFE_MS=$(escape_html "$MILESTONE")
+                        DETAILS+="${NL}${T_MILESTONE}: <code>${SAFE_MS}</code>"
+                    fi
+                    ;;
+                demilestoned)
+                    HEADER="$T_DEMILESTONED"
+                    if [[ -n "$MILESTONE" ]]; then
+                        SAFE_MS=$(escape_html "$MILESTONE")
+                        DETAILS+="${NL}${T_MILESTONE}: <code>${SAFE_MS}</code>"
+                    fi
+                    ;;
+                pinned)
+                    HEADER="$T_PINNED"
+                    ;;
+                unpinned)
+                    HEADER="$T_UNPINNED"
+                    ;;
+                locked)
+                    HEADER="$T_LOCKED"
+                    if [[ -n "$LOCK_REASON" ]]; then
+                        SAFE_LR=$(escape_html "$LOCK_REASON")
+                        DETAILS+="${NL}${T_LOCK_REASON}: <code>${SAFE_LR}</code>"
+                    fi
+                    ;;
+                unlocked)
+                    HEADER="$T_UNLOCKED"
+                    ;;
+                transferred)
+                    HEADER="$T_TRANSFERRED"
+                    ;;
+                typed|untyped)
+                    HEADER="$T_TYPED"
+                    SAFE_ACT=$(escape_html "$ACTION")
+                    DETAILS+="${NL}${T_ACTION}: <code>${SAFE_ACT}</code>"
+                    ;;
+                *)
+                    HEADER="$T_UNKNOWN_ACTION"
+                    SAFE_ACT=$(escape_html "${ACTION:-none}")
+                    DETAILS+="${NL}${T_EVENT}: <code>issues</code> | ${T_ACTION}: <code>${SAFE_ACT}</code>"
+                    ;;
+            esac
+
+        elif [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            case "$ACTION" in
+                created)
+                    HEADER="$T_COMM_CREATED"
+                    BODY_TEXT="$COMMENT_BODY"
+                    [[ -n "$COMMENT_URL" ]] && TARGET_URL="$COMMENT_URL"
+                    ;;
+                edited)
+                    HEADER="$T_COMM_EDITED"
+                    BODY_TEXT="$COMMENT_BODY"
+                    [[ -n "$COMMENT_URL" ]] && TARGET_URL="$COMMENT_URL"
+                    ;;
+                deleted)
+                    HEADER="$T_COMM_DELETED"
+                    BODY_TEXT="$COMMENT_BODY"
+                    TARGET_URL="$ISSUE_URL"
+                    ;;
+                *)
+                    HEADER="$T_UNKNOWN_ACTION"
+                    SAFE_ACT=$(escape_html "${ACTION:-none}")
+                    DETAILS+="${NL}${T_EVENT}: <code>issue_comment</code> | ${T_ACTION}: <code>${SAFE_ACT}</code>"
+                    [[ -n "$COMMENT_URL" ]] && TARGET_URL="$COMMENT_URL"
+                    ;;
+            esac
+
         else
-            echo "Unhandled issue action: $ACTION"
-            exit 0
+            HEADER="$T_UNKNOWN_EVENT"
+            SAFE_EV=$(escape_html "${EVENT_NAME:-unknown}")
+            SAFE_ACT=$(escape_html "${ACTION:-none}")
+            DETAILS+="${NL}${T_EVENT}: <code>${SAFE_EV}</code> | ${T_ACTION}: <code>${SAFE_ACT}</code>"
+        fi
+
+        # 6. Сначала обрабатываем BODY_TEXT, чтобы понять, был ли там приоритетный @тег
+        BODY_BLOCK=""
+        if [[ -n "${BODY_TEXT//[[:space:]]/}" ]]; then
+            TRUNCATED_BODY=$(truncate_body "$BODY_TEXT")
+            SAFE_BODY=$(escape_html "$TRUNCATED_BODY")
+            replace_mentions "$SAFE_BODY"
+            BODY_BLOCK="${NL}${NL}<blockquote>${REPLACED_TEXT}</blockquote>"
+        fi
+
+        # 7. Выбор ОДНОГО получателя @тега, если в тексте его ещё не было
+        ACTOR_LOWER=$(to_lower "$ACTOR")
+        PING_GH=""
+
+        if [[ "$BODY_HAS_TAG" == "false" ]]; then
+            if [[ "$EVENT_NAME" == "issues" && ( "$ACTION" == "assigned" || "$ACTION" == "unassigned" ) ]]; then
+                if [[ -n "$EVENT_ASSIGNEE" && "$(to_lower "$EVENT_ASSIGNEE")" != "$ACTOR_LOWER" ]]; then
+                    PING_GH="$EVENT_ASSIGNEE"
+                elif [[ -n "$ISSUE_AUTHOR" && "$(to_lower "$ISSUE_AUTHOR")" != "$ACTOR_LOWER" ]]; then
+                    PING_GH="$ISSUE_AUTHOR"
+                fi
+            else
+                # Приоритет: создатель задачи -> если действие сделал сам создатель, то ответственный (assignee)
+                if [[ -n "$ISSUE_AUTHOR" && "$(to_lower "$ISSUE_AUTHOR")" != "$ACTOR_LOWER" ]]; then
+                    PING_GH="$ISSUE_AUTHOR"
+                elif [[ -n "$ISSUE_ASSIGNEE" && "$(to_lower "$ISSUE_ASSIGNEE")" != "$ACTOR_LOWER" ]]; then
+                    PING_GH="$ISSUE_ASSIGNEE"
+                fi
+            fi
+        fi
+
+        # Для assigned/unassigned показываем кого назначили/сняли (с @ только если он выбран как PING_GH)
+        if [[ "$EVENT_NAME" == "issues" && ( "$ACTION" == "assigned" || "$ACTION" == "unassigned" ) && -n "$EVENT_ASSIGNEE" ]]; then
+            LABEL_KEY="$T_ASSIGNEE"
+            [[ "$ACTION" == "unassigned" ]] && LABEL_KEY="$T_UNASSIGNEE"
+            SAFE_EV_ASS=$(escape_html "$EVENT_ASSIGNEE")
+            if [[ -n "$PING_GH" && "$(to_lower "$PING_GH")" == "$(to_lower "$EVENT_ASSIGNEE")" ]]; then
+                PING_TG=$(get_tg_nick "$EVENT_ASSIGNEE")
+                SAFE_PING_TG=$(escape_html "$PING_TG")
+                DETAILS+="${NL}${LABEL_KEY}: <b>${SAFE_PING_TG}</b> (<code>${SAFE_EV_ASS}</code>)"
+                PING_GH="" # уже тегнули в этой строке
+            else
+                DETAILS+="${NL}${LABEL_KEY}: <code>${SAFE_EV_ASS}</code>"
+            fi
+        fi
+
+        # Добавляем единственный @тег адресата (если он ещё не был выведен)
+        if [[ -n "$PING_GH" ]]; then
+            PING_TG=$(get_tg_nick "$PING_GH")
+            SAFE_PING_TG=$(escape_html "$PING_TG")
+            SAFE_PING_GH=$(escape_html "$PING_GH")
+            DETAILS+="${NL}${T_TO}: ${SAFE_PING_TG} (<code>${SAFE_PING_GH}</code>)"
         fi
 
         if [[ -n "$LABELS" ]]; then
             SAFE_LABELS=$(escape_html "$LABELS")
-            DETAILS="${DETAILS}\n${T_LABELS}: <code>${SAFE_LABELS}</code>"
+            DETAILS+="${NL}${T_LABELS}: <code>${SAFE_LABELS}</code>"
         fi
 
-        SAFE_TITLE=$(escape_html "$ISSUE_TITLE")
-        MESSAGE=$(echo -e "${HEADER}\n${DETAILS}\n\n📌 <a href=\"${ISSUE_URL}\">Issue #${ISSUE_NUM}: ${SAFE_TITLE}</a>")
+        # 8. Финальная сборка сообщения
+        MESSAGE="${HEADER}${NL}${DETAILS}${BODY_BLOCK}"
 
-        # 7. Отправка в Telegram
+        if [[ -n "$ISSUE_NUM" && -n "$TARGET_URL" ]]; then
+            SAFE_TITLE=$(escape_html "$ISSUE_TITLE")
+            SAFE_URL=$(escape_html "$TARGET_URL")
+            OBJ_TYPE="Issue"
+            [[ "$IS_PR" == "true" ]] && OBJ_TYPE="PR"
+            MESSAGE+="${NL}${NL}📌 <a href=\"${SAFE_URL}\">${OBJ_TYPE} #${ISSUE_NUM}: ${SAFE_TITLE}</a>"
+        else
+            RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
+            MESSAGE+="${NL}${NL}🔗 <a href=\"${RUN_URL}\">${T_VIEW_RUN}</a>"
+        fi
+
+        # 9. Отправка в Telegram
         CURL_ARGS=(
             -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage"
             -d "chat_id=${CHAT_ID}"
@@ -154,11 +478,15 @@ runs:
             CURL_ARGS+=(-d "message_thread_id=${THREAD_ID}")
         fi
 
-        HTTP_RESPONSE=$(curl -w "%{http_code}" -o /dev/null "${CURL_ARGS[@]}")
+        RESPONSE_FILE=$(mktemp)
+        HTTP_RESPONSE=$(curl -w "%{http_code}" -o "$RESPONSE_FILE" "${CURL_ARGS[@]}")
 
         if [[ "$HTTP_RESPONSE" != "200" ]]; then
             echo "Error sending Telegram message! HTTP code: $HTTP_RESPONSE"
+            cat "$RESPONSE_FILE"
+            rm -f "$RESPONSE_FILE"
             exit 1
         fi
 
-        echo "Issue notification successfully sent."
+        rm -f "$RESPONSE_FILE"
+        echo "Notification successfully sent."
