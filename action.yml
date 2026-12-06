@@ -21,7 +21,7 @@ inputs:
   ignore_bots:
     description: "Do not send notifications if the actor is a bot"
     required: false
-    default: "true"
+    default: "false"
   language:
     description: "Language of the notification (ru / en)"
     required: false
