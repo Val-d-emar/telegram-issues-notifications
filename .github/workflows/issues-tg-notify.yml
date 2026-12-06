@@ -1,14 +1,28 @@
 name: Issues Notifier
-
+# ПРЕДУПРЕЖДЕНИЕ: этот файл здесь для отладки, используйте его как образец только с пониманием того, что вы делаете
+# WARNING: this file is here for debugging, use it as a sample only with an understanding of what you are doing
 on:
   issues:
-    types: [opened, closed, reopened, assigned]
+    types:
+      - opened
+      - edited
+      - deleted
+      - closed
+      - reopened
+      - assigned
+      - unassigned
+      - transferred
+  issue_comment:
+    types:
+      - created
+      - edited
+      - deleted
 
 permissions:
   contents: read
 
 concurrency:
-  group: issues-notify-${{ github.event.issue.number }}-${{ github.event.action }}-${{ github.event.assignee.login || github.run_id }}
+  group: issues-notify-${{ github.event_name }}-${{ github.event.issue.number }}-${{ github.event.action }}-${{ github.event.comment.id || github.event.assignee.login || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -17,7 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Send Issue Notification
-        uses: Val-d-emar/telegram-issues-notifications@v1
+        # Используйте здесь метку актуально релиза, например @v1
+        # Use the release tag here, for example @v1
+        uses: Val-d-emar/telegram-issues-notifications@dev
         with:
           bot_token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           chat_id: ${{ secrets.TELEGRAM_GROUP_ID }}
@@ -30,5 +46,5 @@ jobs:
           # gh_nicknameN=telegram_nicknameN
           ####################################
           # gh_nickname - логин в гитхабе
-          # telegram_nickname - логин в телеграме          
+          # telegram_nickname - логин в телеграме
           language: "ru"
