@@ -13,32 +13,17 @@ A simple, fast, and pure-Bash GitHub Action to send Telegram notifications for G
 ### ✨ Features
 
 - **Zero dependencies:** Runs instantly using pure Bash and `curl`.
-- **Issues & Comments:** Tracks both `issues` lifecycle events and `issue_comment` activity with quoted previews (`<blockquote>`) and direct links to comments.
-- **Smart Single-Tag Mentioning:**
-  - Maps GitHub usernames (`user_map`) both in notifications and inside `@mentions` in issue/comment text.
-  - **Never pings the actor** (the person who triggered the event).
-  - Guarantees **at most 1 active `@mention`** per Telegram message so Telegram reliably triggers push notifications:
-    1. **Priority 1:** First `@mention` inside the issue/comment body (excluding the actor). Additional mentions are rendered without `@` (`<code>nick</code>`).
-    2. **Priority 2:** If there are no mentions in the body — pings the assignee (for `assigned`/`unassigned`), or the **issue author** (when someone else acts), or the **issue assignee** (when the author acts on their own issue).
-- **No Silent Drops:** Unknown events or actions trigger a warning notification instead of being silently ignored.
-- **PR Comment Filtering:** Can optionally ignore `issue_comment` events coming from Pull Requests (`ignore_pr_comments`).
-- **Bot Ignoring:** Can ignore actions triggered by `[bot]` accounts (e.g., `dependabot`).
-- **Thread Support:** Sends messages to specific topics in Telegram Supergroups (`message_thread_id`).
-- **i18n:** Supports English (`en`) and Russian (`ru`).
-- **Safe:** Escapes HTML characters (`&`, `<`, `>`, `"`) and uses URL-encoding so special symbols, quotes, or backslashes won't break message delivery.
+- **Smart Mentioning & Single-Ping:** Maps GitHub usernames to Telegram, converts `@mentions` inside text, and keeps **only one** active `@tag` per notification to avoid spam.
+- **Body Preview (`blockquote`):** Shows trimmed issue/comment text with configurable `max_body_length`.
+- **PR Comment Filtering:** Can skip `issue_comment` events that belong to Pull Requests (`ignore_pr_comments`).
+- **Context Override (`override_*`):** Allows passing outputs from previous workflow steps (e.g., AI bots) when `github.event` still holds the original trigger.
+- **Thread Support & i18n:** Supports Telegram Supergroup Topics and `en` / `ru` languages.
+- **Safe:** Escapes HTML characters (`&`, `<`, `>`) and uses URL-encoding.
 
 ### 🚀 Supported Events
 
-- **`issues`:**
-  - `opened`, `edited`, `deleted`, `reopened`
-  - `closed` (distinguishes between _Completed_, _Not Planned_, and _Duplicate_)
-  - `assigned`, `unassigned`
-  - `labeled`, `unlabeled`
-  - `milestoned`, `demilestoned`
-  - `pinned`, `unpinned`, `locked`, `unlocked`, `transferred`, `typed`, `untyped`
-- **`issue_comment`:**
-  - `created`, `edited`, `deleted`
-- **Fallback:** Any other unexpected event or action sends a `⚠️ Unknown Event / Action` notification with details and a link.
+- **`issues`:** `opened`, `edited`, `deleted`, `reopened`, `closed` (_Completed_ / _Not Planned_ / _Duplicate_), `assigned`, `unassigned`, `labeled`, `unlabeled`, `milestoned`, `demilestoned`, `pinned`, `unpinned`, `locked`, `unlocked`, `transferred`, `typed`, `untyped`.
+- **`issue_comment`:** `created`, `edited`, `deleted` (with optional PR comment filtering).
 
 ### 🛠 Usage
 
@@ -96,17 +81,45 @@ jobs:
           language: "en"
 ```
 
+🤖 Combining with AI bots (override_*)
+When an AI helper step posts a comment inside a workflow, github.event still contains the original trigger. Pass the step outputs via override_*:
+
+```yaml
+- name: Notify AI Reply in Telegram
+        if: steps.ai.outputs.executed == 'true' && steps.ai.outputs.status == 'success'
+        uses: Val-d-emar/telegram-issues-notifications@v1
+        with:
+          bot_token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          chat_id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          user_map: ${{ secrets.TELEGRAM_USER_MAP }}
+          language: "en"
+          max_body_length: "600"
+          override_event_name: "issue_comment"
+          override_action: "created"
+          override_actor: "AI (${{ steps.ai.outputs.provider }})"
+          override_body: ${{ steps.ai.outputs.response }}
+          override_url: ${{ steps.ai.outputs.comment_url }}
+
+```
+
 ### ⚙️ Inputs
 
-| Input                | Required | Default | Description                                                            |
-| -------------------- | -------- | ------- | ---------------------------------------------------------------------- |
-| `bot_token`          | **Yes**  |         | Your Telegram Bot Token.                                               |
-| `chat_id`            | **Yes**  |         | Target chat ID (Group, Channel, or User).                              |
-| `message_thread_id`  | No       |         | Target Thread ID (if your group uses Topics).                          |
-| `user_map`           | No       |         | Mapping of GitHub usernames to Telegram usernames (`gh_user=tg_user`). |
-| `ignore_bots`        | No       | `false` | Do not send notifications if the actor is a `[bot]` account.           |
-| `ignore_pr_comments` | No       | `true`  | Ignore `issue_comment` events originating from Pull Requests.          |
-| `language`           | No       | `ru`    | Notification language (`en` or `ru`).                                  |
+
+| Input                 | Required | Default | Description                                                               |
+| --------------------- | -------- | ------- | ------------------------------------------------------------------------- |
+| `bot_token`           | **Yes**  |         | Your Telegram Bot Token.                                                  |
+| `chat_id`             | **Yes**  |         | Target chat ID (Group, Channel, or User).                                 |
+| `message_thread_id`   | No       |         | Target Thread ID (if your group uses Topics).                             |
+| `user_map`            | No       |         | Mapping of GitHub usernames to Telegram usernames.                        |
+| `ignore_bots`         | No       | `false` | Ignore actions triggered by `[bot]` accounts.                             |
+| `ignore_pr_comments`  | No       | `true`  | Ignore `issue_comment` events originating from Pull Requests.             |
+| `language`            | No       | `ru`    | Notification language (`en` or `ru`).                                     |
+| `max_body_length`     | No       | `300`   | Max length of issue/comment body snippet (`0` = no truncation).           |
+| `override_event_name` | No       |         | Override `github.event_name` (e.g., `issue_comment`).                     |
+| `override_action`     | No       |         | Override `github.event.action` (e.g., `created`).                         |
+| `override_actor`      | No       |         | Override `github.actor` (e.g., `AI (deepseek)`). Automatically pings author. |
+| `override_body`       | No       |         | Override issue/comment body text.                                         |
+| `override_url`        | No       |         | Override target link URL (e.g., newly created bot comment `html_url`).    |                               |
 
 ### 👥 User Mapping (`user_map`)
 
@@ -147,6 +160,8 @@ This project is licensed under the [MIT License](LICENSE).
 - **Поддержка топиков (Threads):** Умеет отправлять сообщения в конкретные ветки супергрупп (`message_thread_id`).
 - **i18n:** Поддерживает русский (`ru`) и английский (`en`) языки.
 - **Безопасность:** Экранирует HTML-символы (`&`, `<`, `>`, `"`) и использует URL-encoding, поэтому спецсимволы, кавычки, обратные слэши и переносы строк в тексте не сломают отправку.
+- **Переопределение контекста (`override_*`):** Позволяет отправлять ответы AI-ботов и результаты предыдущих шагов workflow поверх исходного `github.event`.
+- **Превью текста (`blockquote`):** Показывает текст задачи или комментария с настраиваемой обрезкой (`max_body_length`).
 
 ### 🚀 Поддерживаемые события
 
@@ -217,17 +232,43 @@ jobs:
           language: "ru"
 ```
 
+🤖 Комбинирование с AI-ботами (override_*)
+Когда шаг с AI-ботом публикует комментарий внутри workflow, github.event всё ещё хранит исходное событие. Передайте outputs шага через параметры override_*:
+
+```yaml
+- name: Notify AI Reply in Telegram
+        if: steps.ai.outputs.executed == 'true' && steps.ai.outputs.status == 'success'
+        uses: Val-d-emar/telegram-issues-notifications@v1
+        with:
+          bot_token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          chat_id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          user_map: ${{ secrets.TELEGRAM_USER_MAP }}
+          language: "ru"
+          max_body_length: "600"
+          override_event_name: "issue_comment"
+          override_action: "created"
+          override_actor: "AI (${{ steps.ai.outputs.provider }})"
+          override_body: ${{ steps.ai.outputs.response }}
+          override_url: ${{ steps.ai.outputs.comment_url }}
+```
+
 ### ⚙️ Параметры (Inputs)
 
-| Параметр             | Обязательный | По умолчанию | Описание                                                           |
-| -------------------- | ------------ | ------------ | ------------------------------------------------------------------ |
-| `bot_token`          | **Да**       |              | Токен вашего Telegram-бота.                                        |
-| `chat_id`            | **Да**       |              | ID чата (группа, канал или ЛС).                                    |
-| `message_thread_id`  | Нет          |              | ID топика (ветки), если группа в режиме форума.                    |
-| `user_map`           | Нет          |              | Маппинг никнеймов GitHub -> Telegram (`gh_user=tg_user`).          |
-| `ignore_bots`        | Нет          | `false`      | Не отправлять уведомления, если действие совершил `[bot]`-аккаунт. |
-| `ignore_pr_comments` | Нет          | `true`       | Игнорировать события `issue_comment`, относящиеся к Pull Request.  |
-| `language`           | Нет          | `ru`         | Язык уведомлений (`en` или `ru`).                                  |
+| Параметр              | Обязательный | По умолчанию | Описание                                                                        |
+| --------------------- | ------------ | ------------ | ------------------------------------------------------------------------------- |
+| `bot_token`           | **Да**       |              | Токен вашего Telegram бота.                                                     |
+| `chat_id`             | **Да**       |              | ID чата (группа, канал или ЛС).                                                 |
+| `message_thread_id`   | Нет          |              | ID топика (ветки), если группа в режиме форума.                                 |
+| `user_map`            | Нет          |              | Маппинг никнеймов GitHub -> Telegram.                                           |
+| `ignore_bots`         | Нет          | `false`      | Не отправлять уведомления, если действие совершил `[bot]`.                      |
+| `ignore_pr_comments`  | Нет          | `true`       | Игнорировать `issue_comment`, оставленные в Pull Request'ах.                    |
+| `language`            | Нет          | `ru`         | Язык уведомлений (`en` или `ru`).                                               |
+| `max_body_length`     | Нет          | `300`        | Макс. длина превью текста (`0` = без обрезки).                                  |
+| `override_event_name` | Нет          |              | Переопределить `github.event_name` (например, `issue_comment`).                 |
+| `override_action`     | Нет          |              | Переопределить `github.event.action` (например, `created`).                     |
+| `override_actor`      | Нет          |              | Переопределить `github.actor` (например, `AI (deepseek)`). Авто-тегнет автора.  |
+| `override_body`       | Нет          |              | Переопределить текст задачи или комментария.                                    |
+| `override_url`        | Нет          |              | Переопределить ссылку на объект (например, `comment_url` созданного ответа).    |                                |
 
 ### 👥 Маппинг пользователей (`user_map`)
 
