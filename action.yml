@@ -97,6 +97,9 @@ runs:
         OVERRIDE_BODY: ${{ inputs.override_body }}
         OVERRIDE_URL: ${{ inputs.override_url }}
       run: |
+        # Отключаем Bash 5.2+ patsub_replacement, чтобы '&' в ${s//</&lt;} не подставлял '<'
+        shopt -u patsub_replacement 2>/dev/null || true
+        
         # 0. Переопределение контекста события/автора (если переданы override_*)
         [[ -n "$OVERRIDE_EVENT_NAME" ]] && EVENT_NAME="$OVERRIDE_EVENT_NAME"
         [[ -n "$OVERRIDE_ACTION" ]] && ACTION="$OVERRIDE_ACTION"
