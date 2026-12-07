@@ -30,6 +30,26 @@ inputs:
     description: "Language of the notification (ru / en)"
     required: false
     default: "ru"
+  # настройки обрезки текста и переопределения контекста для ботов
+  max_body_length:
+    description: "Maximum length of body snippet (0 = no truncation)"
+    required: false
+    default: "300"
+  override_event_name:
+    description: "Override github.event_name (e.g., issue_comment)"
+    required: false
+  override_action:
+    description: "Override github.event.action (e.g., created)"
+    required: false
+  override_actor:
+    description: "Override github.actor (e.g., AI (deepseek))"
+    required: false
+  override_body:
+    description: "Override issue/comment body text"
+    required: false
+  override_url:
+    description: "Override target link URL (e.g., bot comment html_url)"
+    required: false
 
 runs:
   using: "composite"
@@ -68,7 +88,20 @@ runs:
 
         COMMENT_BODY: ${{ github.event.comment.body }}
         COMMENT_URL: ${{ github.event.comment.html_url }}
+        
+        # переменные для max_body_length и override_*
+        MAX_BODY_LENGTH: ${{ inputs.max_body_length }}
+        OVERRIDE_EVENT_NAME: ${{ inputs.override_event_name }}
+        OVERRIDE_ACTION: ${{ inputs.override_action }}
+        OVERRIDE_ACTOR: ${{ inputs.override_actor }}
+        OVERRIDE_BODY: ${{ inputs.override_body }}
+        OVERRIDE_URL: ${{ inputs.override_url }}
       run: |
+        # 0. Переопределение контекста события/автора (если переданы override_*)
+        [[ -n "$OVERRIDE_EVENT_NAME" ]] && EVENT_NAME="$OVERRIDE_EVENT_NAME"
+        [[ -n "$OVERRIDE_ACTION" ]] && ACTION="$OVERRIDE_ACTION"
+        [[ -n "$OVERRIDE_ACTOR" ]] && ACTOR="$OVERRIDE_ACTOR"
+
         # 1. Проверка на бота
         if [[ "$IGNORE_BOTS" == "true" && "$ACTOR" == *"[bot]"* ]]; then
             echo "Actor is a bot. Skipping."
@@ -98,10 +131,18 @@ runs:
 
         truncate_body() {
             local body="$1"
-            if [ ${#body} -gt 300 ]; then
-                printf '%s...' "${body:0:297}"
-            else
+            local limit="$MAX_BODY_LENGTH"
+            if [[ ! "$limit" =~ ^[0-9]+$ ]]; then
+                limit=300
+            fi
+
+            if (( limit == 0 || ${#body} <= limit )); then
                 printf '%s' "$body"
+            elif (( limit <= 3 )); then
+                printf '%s' "${body:0:$limit}"
+            else
+                local cut_len=$((limit - 3))
+                printf '%s...' "${body:0:$cut_len}"
             fi
         }
 
@@ -392,6 +433,10 @@ runs:
             SAFE_ACT=$(escape_html "${ACTION:-none}")
             DETAILS+="${NL}${T_EVENT}: <code>${SAFE_EV}</code> | ${T_ACTION}: <code>${SAFE_ACT}</code>"
         fi
+
+        # принудительная подмена текста и ссылки (перекрывает исходный github.event)
+        [[ -n "$OVERRIDE_BODY" ]] && BODY_TEXT="$OVERRIDE_BODY"
+        [[ -n "$OVERRIDE_URL" ]] && TARGET_URL="$OVERRIDE_URL"
 
         # 6. Сначала обрабатываем BODY_TEXT, чтобы понять, был ли там приоритетный @тег
         BODY_BLOCK=""
